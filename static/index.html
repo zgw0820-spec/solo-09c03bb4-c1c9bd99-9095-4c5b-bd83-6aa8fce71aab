@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>QUIC 换网续传演练台</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">FastAPI · aioquic · UDP source-port migration</p>
+        <h1>QUIC 换网续传演练台</h1>
+        <p class="subtitle">
+          一笔分段上传途中切换 UDP 转发器面向服务端的源端口；只有服务端完成 QUIC
+          路径验证才显示成功，否则超时退回旧端口，并沿原连接续完。
+        </p>
+      </div>
+      <div class="connection-pill" id="globalHealth">检查服务中…</div>
+    </header>
+
+    <main class="layout">
+      <section class="panel controls">
+        <h2>开始演练</h2>
+        <div class="preset-row">
+          <button class="primary" id="btnSuccess" type="button">成功切换（新路径不丢包）</button>
+          <button class="danger" id="btnTimeout" type="button">超时退回（新路径全丢包）</button>
+        </div>
+
+        <details>
+          <summary>高级参数</summary>
+          <div class="form-grid">
+            <label>分段数
+              <input id="segmentCount" type="number" min="1" max="64" value="6" />
+            </label>
+            <label>每段 KiB
+              <input id="segmentSize" type="number" min="1" max="4096" value="64" />
+            </label>
+            <label>传完几段后切换
+              <input id="switchAfter" type="number" min="1" max="63" value="2" />
+            </label>
+            <label>段间隔 ms
+              <input id="segmentDelay" type="number" min="0" max="10000" step="50" value="350" />
+            </label>
+            <label>验证超时 ms
+              <input id="validationTimeout" type="number" min="500" max="30000" step="100" value="4000" />
+            </label>
+            <label>新路径丢包率
+              <input id="lossRate" type="number" min="0" max="1" step="0.1" value="0" />
+            </label>
+          </div>
+          <button class="secondary" id="btnCustom" type="button">按参数开始</button>
+        </details>
+
+        <div class="legend">
+          <p><span class="dot old"></span>旧源端口在试切期间保持打开。</p>
+          <p><span class="dot new"></span>新端口必须出现在服务端“已验证端口”中。</p>
+          <p><span class="dot dup"></span>重复分段只回 ACK，不会再次写入。</p>
+        </div>
+      </section>
+
+      <section class="panel status-panel">
+        <div class="panel-title-row">
+          <h2>演练状态</h2>
+          <span class="badge idle" id="drillStatus">尚未开始</span>
+        </div>
+
+        <div class="metric-grid">
+          <article class="metric">
+            <span>切换结果</span>
+            <strong id="switchResult">—</strong>
+            <small id="switchDetail">等待开始</small>
+          </article>
+          <article class="metric highlight">
+            <span>服务端实际对端端口</span>
+            <strong id="actualPeerPort">—</strong>
+            <small id="activePathValidated">QUIC 路径验证状态：—</small>
+          </article>
+          <article class="metric">
+            <span>服务端收齐唯一字节</span>
+            <strong id="receivedBytes">0 / 0</strong>
+            <div class="progress"><i id="byteProgress"></i></div>
+            <small id="segmentProgress">0 段已写入</small>
+          </article>
+          <article class="metric">
+            <span>重复拦截 / 落盘次数</span>
+            <strong><span id="duplicateCount">0</span> / <span id="writeCount">0</span></strong>
+            <small id="quicCid">QUIC ODCID：—</small>
+          </article>
+        </div>
+
+        <div class="topology">
+          <div class="node">演练页 / FastAPI</div>
+          <div class="arrow">HTTP 控制 + 轮询</div>
+          <div class="node">Web 编排器 / aioquic 客户端</div>
+          <div class="arrow">QUIC → <code>relay:8443</code></div>
+          <div class="node relay">
+            UDP 转发器<br />
+            <small>
+              旧源端口 <b id="oldPort">—</b>
+              · 新源端口 <b id="newPort">—</b>
+              · 当前 <b id="activePort">—</b>
+            </small>
+          </div>
+          <div class="arrow">NAT/换网式源端口切换 → <code>quic-server:4433</code></div>
+          <div class="node server">aioquic 服务端<br /><small id="serverPeer">实际 peer：—</small></div>
+        </div>
+
+        <div class="port-row">
+          <div>
+            <h3>服务端观察到的端口</h3>
+            <p id="observedPorts" class="mono">—</p>
+          </div>
+          <div>
+            <h3>已通过 QUIC 验证的端口</h3>
+            <p id="validatedPorts" class="mono">—</p>
+          </div>
+          <div>
+            <h3>转发器丢包计数（C→S / S→C）</h3>
+            <p class="mono"><span id="droppedC2s">0</span> / <span id="droppedS2c">0</span></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel segments-panel">
+        <div class="panel-title-row">
+          <h2>分段状态</h2>
+          <span class="muted" id="drillId">drill_id：—</span>
+        </div>
+        <div class="segment-grid" id="segmentGrid">
+          <p class="muted">开始后这里会显示每一段的发送、ACK、重试和重复抑制状态。</p>
+        </div>
+      </section>
+
+      <section class="panel log-panel">
+        <h2>事件日志</h2>
+        <div class="log" id="eventLog" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer>
+      判定口径：切换成功必须看到服务端 <code>validated_ports</code> 包含新源端口；超时未看到则 relay 回退旧端口。
+    </footer>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

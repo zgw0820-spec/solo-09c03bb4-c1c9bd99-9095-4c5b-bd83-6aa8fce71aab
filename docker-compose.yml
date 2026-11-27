@@ -1,0 +1,82 @@
+services:
+  quic-server:
+    build:
+      context: .
+    image: quic-nat-drill:latest
+    command: ["python", "-m", "app.server"]
+    environment:
+      HTTP_HOST: "0.0.0.0"
+      HTTP_PORT: "8081"
+      QUIC_HOST: "0.0.0.0"
+      QUIC_PORT: "4433"
+      DATA_DIR: "/data"
+    volumes:
+      - drill-data:/data
+    expose:
+      - "8081"
+      - "4433/udp"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=2)"
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    init: true
+
+  relay:
+    build:
+      context: .
+    image: quic-nat-drill:latest
+    command: ["python", "-m", "app.relay"]
+    environment:
+      HTTP_HOST: "0.0.0.0"
+      HTTP_PORT: "8082"
+      RELAY_INGRESS_HOST: "0.0.0.0"
+      RELAY_INGRESS_PORT: "8443"
+      UPSTREAM_HOST: "quic-server"
+      UPSTREAM_PORT: "4433"
+    expose:
+      - "8082"
+      - "8443/udp"
+    depends_on:
+      quic-server:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8082/health', timeout=2)"
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    init: true
+
+  web:
+    build:
+      context: .
+    image: quic-nat-drill:latest
+    command: ["python", "-m", "app.web"]
+    environment:
+      HTTP_HOST: "0.0.0.0"
+      HTTP_PORT: "8080"
+      RELAY_CONTROL_URL: "http://relay:8082"
+      SERVER_STATUS_URL: "http://quic-server:8081"
+      RELAY_QUIC_HOST: "relay"
+      RELAY_QUIC_PORT: "8443"
+    ports:
+      - "8080:8080"
+    depends_on:
+      quic-server:
+        condition: service_healthy
+      relay:
+        condition: service_healthy
+    init: true
+
+volumes:
+  drill-data:
