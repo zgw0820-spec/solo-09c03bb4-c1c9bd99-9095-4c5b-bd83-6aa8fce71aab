@@ -71,6 +71,12 @@ class DrillRecord:
     events: list[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     completed_at: Optional[float] = None
+    # Per-drill relay isolation. ``relay_snapshot`` is the last known view and
+    # stays available after the session's sockets are released.
+    relay_session_id: Optional[str] = None
+    relay_ingress_port: Optional[int] = None
+    relay_snapshot: Dict[str, Any] = field(default_factory=dict)
+    relay_released: bool = False
 
     def add_event(self, kind: str, message: str, **extra: Any) -> None:
         item = {"ts": time.time(), "kind": kind, "message": message}
@@ -95,9 +101,15 @@ class DrillRecord:
             "events": self.events[-100:],
             "error": self.error,
             "completed_at": self.completed_at,
+            "relay_session_id": self.relay_session_id,
+            "relay_ingress_port": self.relay_ingress_port,
+            # Last known per-drill relay view (ports + drop counters). The web
+            # layer refreshes it live and keeps serving it after release.
+            "relay": self.relay_snapshot,
+            "relay_released": self.relay_released,
             "relay_quic_endpoint": {
                 "host": RELAY_QUIC_HOST,
-                "port": RELAY_QUIC_PORT,
+                "port": self.relay_ingress_port or RELAY_QUIC_PORT,
             },
         }
 
@@ -213,6 +225,97 @@ class DrillManager:
             await asyncio.sleep(0.2)
         raise RuntimeError(f"service did not become healthy: {url}: {last_error}")
 
+    def _relay_session_url(self, record: DrillRecord, suffix: str = "") -> str:
+        return (
+            f"{RELAY_CONTROL_URL}/relay/sessions/{record.drill_id}"
+            + (f"/{suffix}" if suffix else "")
+        )
+
+    def _cache_relay_snapshot(self, record: DrillRecord, snapshot: Dict[str, Any]) -> None:
+        record.relay_snapshot = snapshot
+        active = snapshot.get("active_port")
+        if active is not None:
+            record.switch.active_port = active
+
+    async def prepare_relay_session(self, record: DrillRecord) -> Dict[str, Any]:
+        """Arm a relay session that belongs exclusively to this drill."""
+        assert self.http is not None
+        record.phase = "arming_relay_session"
+        response = await self.http.post(
+            f"{RELAY_CONTROL_URL}/relay/sessions",
+            json={"session_id": record.drill_id},
+            timeout=8.0,
+        )
+        response.raise_for_status()
+        snapshot = response.json()
+        record.relay_session_id = record.drill_id
+        ingress_port = snapshot.get("ingress_port")
+        record.relay_ingress_port = int(ingress_port) if ingress_port else RELAY_QUIC_PORT
+        record.relay_released = False
+        self._cache_relay_snapshot(record, snapshot)
+        record.switch.old_port = snapshot.get("old_port") or snapshot.get("active_port")
+        record.switch.active_port = record.switch.old_port
+        record.add_event(
+            "relay_ready",
+            f"已为本场分配独立转发会话：QUIC 入口端口 {record.relay_ingress_port}，"
+            f"面向服务端初始源端口 {record.switch.old_port}",
+            old_port=record.switch.old_port,
+            ingress_port=record.relay_ingress_port,
+        )
+        return snapshot
+
+    async def refresh_relay_snapshot(self, record: DrillRecord) -> None:
+        assert self.http is not None
+        if not record.relay_session_id:
+            return
+        try:
+            response = await self.http.get(
+                self._relay_session_url(record, "state"), timeout=1.5
+            )
+            if response.status_code == 200:
+                self._cache_relay_snapshot(record, response.json())
+        except Exception:
+            # Polling refresh is best-effort; command responses and the final
+            # release snapshot remain authoritative enough for the UI.
+            pass
+
+    async def release_relay_session(self, record: DrillRecord) -> None:
+        """Close this drill's relay sockets exactly once; retain final stats."""
+        assert self.http is not None
+        session_id = record.relay_session_id
+        if not session_id or record.relay_released:
+            return
+        # Mark first so cancellation/re-entry cannot double-release.
+        record.relay_released = True
+        try:
+            response = await self.http.delete(
+                f"{RELAY_CONTROL_URL}/relay/sessions/{session_id}", timeout=4.0
+            )
+            if response.status_code == 200:
+                snapshot = response.json()
+                self._cache_relay_snapshot(record, snapshot)
+            else:
+                await self.refresh_relay_snapshot(record)
+        except asyncio.CancelledError:
+            # Shutdown cancellation: do not pretend the drill finished normally.
+            raise
+        except Exception:
+            # Relay may already be gone; the last cached snapshot still renders.
+            await self.refresh_relay_snapshot(record)
+        finally:
+            final_drops = (
+                f"丢弃 C→S {record.relay_snapshot.get('dropped_c2s', 0)} / "
+                f"S→C {record.relay_snapshot.get('dropped_s2c', 0)}"
+            )
+            record.add_event(
+                "relay_released",
+                f"本场转发资源已释放；详情保留最后端口 "
+                f"{record.relay_snapshot.get('active_port')} 与丢包计数（{final_drops}）",
+                active_port=record.relay_snapshot.get("active_port"),
+                dropped_c2s=record.relay_snapshot.get("dropped_c2s"),
+                dropped_s2c=record.relay_snapshot.get("dropped_s2c"),
+            )
+
     async def run_drill(self, record: DrillRecord) -> None:
         assert self.http is not None
         req = StartDrillRequest(**record.params)
@@ -236,86 +339,86 @@ class DrillManager:
         )
         response.raise_for_status()
 
-        record.phase = "resetting_relay"
-        response = await self.http.post(f"{RELAY_CONTROL_URL}/relay/reset")
-        response.raise_for_status()
-        relay = response.json()
-        record.switch.old_port = relay.get("old_port") or relay.get("active_port")
-        record.switch.active_port = record.switch.old_port
-        record.add_event(
-            "relay_ready",
-            f"转发器面向服务端的初始源端口为 {record.switch.old_port}",
-            old_port=record.switch.old_port,
-        )
+        # Assign the id up front; the single finally below releases the relay
+        # session even if arming it or any later upload/verification step fails.
+        record.relay_session_id = record.drill_id
+        try:
+            await self.prepare_relay_session(record)
+            assert record.relay_ingress_port is not None
+            relay_quic_port = record.relay_ingress_port
 
-        configuration = QuicConfiguration(
-            is_client=True,
-            alpn_protocols=[ALPN_PROTOCOL],
-            max_data=1024 * 1024 * 1024,
-            max_stream_data=64 * 1024 * 1024,
-        )
-        # The drill uses an ephemeral self-signed certificate inside a private
-        # Compose network; transport security is still real TLS 1.3/QUIC.
-        configuration.verify_mode = ssl.CERT_NONE
-        configuration.server_name = "quic-nat-drill"
+            configuration = QuicConfiguration(
+                is_client=True,
+                alpn_protocols=[ALPN_PROTOCOL],
+                max_data=1024 * 1024 * 1024,
+                max_stream_data=64 * 1024 * 1024,
+            )
+            # The drill uses an ephemeral self-signed certificate inside a private
+            # Compose network; transport security is still real TLS 1.3/QUIC.
+            configuration.verify_mode = ssl.CERT_NONE
+            configuration.server_name = "quic-nat-drill"
 
-        record.phase = "connecting_quic"
-        async with quic_connect(
-            RELAY_QUIC_HOST,
-            RELAY_QUIC_PORT,
-            configuration=configuration,
-        ) as quic:
-            record.status = "uploading"
-            record.phase = "uploading_segments"
+            record.phase = "connecting_quic"
+            async with quic_connect(
+                RELAY_QUIC_HOST,
+                relay_quic_port,
+                configuration=configuration,
+            ) as quic:
+                record.status = "uploading"
+                record.phase = "uploading_segments"
+                record.add_event(
+                    "quic_connected",
+                    "QUIC 握手完成；所有分段将在这一条连接上传输",
+                    remote=(RELAY_QUIC_HOST, relay_quic_port),
+                )
+
+                for index in range(record.segment_count):
+                    payload = make_segment_payload(record.drill_id, index, req.segment_size_kib * 1024)
+
+                    if index == record.switch_index:
+                        ack = await self.switch_and_send_segment(
+                            record, quic, index, payload, req
+                        )
+                    else:
+                        ack = await self.send_segment_with_retries(
+                            record, quic, index, payload, max_attempts=3
+                        )
+                    self.apply_ack(record, index, ack)
+
+                    if req.segment_delay_ms and index < record.segment_count - 1:
+                        await asyncio.sleep(req.segment_delay_ms / 1000.0)
+
+            record.phase = "verifying_server_state"
+            server_snapshot = await self.wait_server_complete(record.drill_id, timeout=10.0)
+            if not server_snapshot.get("complete"):
+                raise RuntimeError("server did not report all segments complete")
+            if server_snapshot.get("unique_bytes") != record.total_bytes:
+                raise RuntimeError(
+                    "server byte mismatch: "
+                    f"{server_snapshot.get('unique_bytes')} != {record.total_bytes}"
+                )
+            if server_snapshot.get("storage_write_syscalls") != record.segment_count:
+                raise RuntimeError(
+                    "unexpected storage write count: "
+                    f"{server_snapshot.get('storage_write_syscalls')} != {record.segment_count}"
+                )
+            if server_snapshot.get("sha256_matches_expected") is False:
+                raise RuntimeError("assembled payload checksum mismatch")
+
+            record.status = "completed"
+            record.phase = "completed"
+            record.completed_at = time.time()
             record.add_event(
-                "quic_connected",
-                "QUIC 握手完成；所有分段将在这一条连接上传输",
-                remote=(RELAY_QUIC_HOST, RELAY_QUIC_PORT),
+                "completed",
+                f"上传完成：{record.total_bytes} 个唯一字节，切换结果={record.switch.state}",
+                unique_bytes=server_snapshot.get("unique_bytes"),
+                duplicate_received=server_snapshot.get("duplicate_received"),
+                storage_write_syscalls=server_snapshot.get("storage_write_syscalls"),
             )
-
-            for index in range(record.segment_count):
-                payload = make_segment_payload(record.drill_id, index, req.segment_size_kib * 1024)
-
-                if index == record.switch_index:
-                    ack = await self.switch_and_send_segment(
-                        record, quic, index, payload, req
-                    )
-                else:
-                    ack = await self.send_segment_with_retries(
-                        record, quic, index, payload, max_attempts=3
-                    )
-                self.apply_ack(record, index, ack)
-
-                if req.segment_delay_ms and index < record.segment_count - 1:
-                    await asyncio.sleep(req.segment_delay_ms / 1000.0)
-
-        record.phase = "verifying_server_state"
-        server_snapshot = await self.wait_server_complete(record.drill_id, timeout=10.0)
-        if not server_snapshot.get("complete"):
-            raise RuntimeError("server did not report all segments complete")
-        if server_snapshot.get("unique_bytes") != record.total_bytes:
-            raise RuntimeError(
-                "server byte mismatch: "
-                f"{server_snapshot.get('unique_bytes')} != {record.total_bytes}"
-            )
-        if server_snapshot.get("storage_write_syscalls") != record.segment_count:
-            raise RuntimeError(
-                "unexpected storage write count: "
-                f"{server_snapshot.get('storage_write_syscalls')} != {record.segment_count}"
-            )
-        if server_snapshot.get("sha256_matches_expected") is False:
-            raise RuntimeError("assembled payload checksum mismatch")
-
-        record.status = "completed"
-        record.phase = "completed"
-        record.completed_at = time.time()
-        record.add_event(
-            "completed",
-            f"上传完成：{record.total_bytes} 个唯一字节，切换结果={record.switch.state}",
-            unique_bytes=server_snapshot.get("unique_bytes"),
-            duplicate_received=server_snapshot.get("duplicate_received"),
-            storage_write_syscalls=server_snapshot.get("storage_write_syscalls"),
-        )
+        finally:
+            # Success, failure and cancellation all release this drill's own
+            # relay sockets; the cached snapshot keeps final ports/counters.
+            await self.release_relay_session(record)
 
     async def switch_and_send_segment(
         self,
@@ -328,7 +431,7 @@ class DrillManager:
         assert self.http is not None
         record.phase = "switching_source_port"
         response = await self.http.post(
-            f"{RELAY_CONTROL_URL}/relay/switch",
+            self._relay_session_url(record, "switch"),
             json={
                 "loss_rate": req.loss_rate,
                 "drop_new_path": req.loss_rate >= 0.999999,
@@ -336,6 +439,7 @@ class DrillManager:
         )
         response.raise_for_status()
         relay = response.json()
+        self._cache_relay_snapshot(record, relay)
         switch = record.switch
         switch.state = "verifying"
         switch.old_port = relay.get("old_port")
@@ -402,9 +506,12 @@ class DrillManager:
                 "switch_timeout",
                 f"{req.validation_timeout_ms} ms 内未验证新端口 {switch.new_port}，退回 {switch.old_port}",
             )
-            revert_response = await self.http.post(f"{RELAY_CONTROL_URL}/relay/revert")
+            revert_response = await self.http.post(
+                self._relay_session_url(record, "revert")
+            )
             revert_response.raise_for_status()
             reverted = revert_response.json()
+            self._cache_relay_snapshot(record, reverted)
             switch.active_port = reverted.get("active_port") or switch.old_port
             switch.state = "reverted"
             switch.resolved_at = time.time()

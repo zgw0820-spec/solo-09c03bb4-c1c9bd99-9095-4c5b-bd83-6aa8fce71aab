@@ -32,6 +32,12 @@ services:
       context: .
     image: quic-nat-drill:latest
     command: ["python", "-m", "app.relay"]
+    # Each drill is armed via POST /relay/sessions and gets its OWN ephemeral
+    # UDP ingress socket plus isolated old/trial server-facing egress ports,
+    # loss rules and counters. Those runtime ports are reachable from the web
+    # service on this user-defined Compose network without extra `ports:`
+    # entries; only the web UI port 8080 is published to the host. 8443 stays
+    # as the legacy/default session ingress.
     environment:
       HTTP_HOST: "0.0.0.0"
       HTTP_PORT: "8082"

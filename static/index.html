@@ -94,7 +94,7 @@
           <div class="node">演练页 / FastAPI</div>
           <div class="arrow">HTTP 控制 + 轮询</div>
           <div class="node">Web 编排器 / aioquic 客户端</div>
-          <div class="arrow">QUIC → <code>relay:8443</code></div>
+          <div class="arrow">QUIC → <code id="relayEndpoint">relay（本场独立 UDP 入口）</code></div>
           <div class="node relay">
             UDP 转发器<br />
             <small>
@@ -119,6 +119,7 @@
           <div>
             <h3>转发器丢包计数（C→S / S→C）</h3>
             <p class="mono"><span id="droppedC2s">0</span> / <span id="droppedS2c">0</span></p>
+            <p class="muted" id="relayReleaseState">端口、丢包规则与计数均按演练场次隔离。</p>
           </div>
         </div>
       </section>

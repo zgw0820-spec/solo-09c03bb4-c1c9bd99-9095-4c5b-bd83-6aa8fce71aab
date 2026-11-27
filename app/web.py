@@ -112,10 +112,18 @@ async def get_drill(drill_id: str) -> Dict[str, Any]:
 
         try:
             response = await manager.http.get(
-                f"{RELAY_CONTROL_URL}/relay/state", timeout=1.2
+                f"{RELAY_CONTROL_URL}/relay/sessions/{drill_id}/state", timeout=1.2
             )
             if response.status_code == 200:
-                snapshot["relay"] = response.json()
+                relay_view = response.json()
+                snapshot["relay"] = relay_view
+                # Keep the manager's cached view fresh so it becomes the final
+                # detail shown after the session is released (404).
+                record.relay_snapshot = relay_view
+            elif response.status_code == 404:
+                # Session released: record.snapshot() already carries the last
+                # cached/final relay snapshot with ports and drop counters.
+                snapshot["relay_released"] = True
         except httpx.HTTPError as exc:
             snapshot["relay_error"] = str(exc)
 

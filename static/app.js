@@ -109,6 +109,28 @@ function renderPorts(drill, server, peer, relay) {
   $("validatedPorts").textContent = (peer.validated_ports || []).join("、") || "—";
   $("droppedC2s").textContent = relay.dropped_c2s ?? 0;
   $("droppedS2c").textContent = relay.dropped_s2c ?? 0;
+
+  // Each drill gets its own relay ingress socket; show the real port the QUIC
+  // client is using rather than the shared well-known port.
+  const endpointEl = $("relayEndpoint");
+  if (endpointEl) {
+    const ingressPort = relay.ingress_port ?? drill.relay_ingress_port;
+    endpointEl.textContent = ingressPort
+      ? `relay:${ingressPort}（本场隔离入口）`
+      : "relay（本场独立 UDP 入口）";
+  }
+
+  // Once the drill finishes, its relay sockets are released and the API keeps
+  // serving the final cached ports/counters for this drill.
+  const releaseEl = $("relayReleaseState");
+  if (releaseEl) {
+    const released = relay.released || drill.relay_released;
+    if (released) {
+      releaseEl.textContent = "本场转发资源已释放；显示的是最后转发端口与最终丢包数。";
+    } else if (relay.session_id) {
+      releaseEl.textContent = `转发会话 ${relay.session_id} 独立隔离中（端口 / 丢包 / 计数）。`;
+    }
+  }
 }
 
 function renderMetrics(drill, server) {

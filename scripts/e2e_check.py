@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict
 
@@ -138,6 +139,186 @@ def assert_common(drill: Dict[str, Any]) -> Dict[str, Any]:
     relay = drill.get("relay") or {}
     assert "old" in (relay.get("egresses") or {}), relay
     return {"server": server, "peer": peer, "switch": switch, "relay": relay}
+
+
+def _post_drill(web_base: str, payload: Dict[str, Any]) -> str:
+    created = httpx.post(f"{web_base}/api/drills", json=payload, timeout=5)
+    created.raise_for_status()
+    return created.json()["drill_id"]
+
+
+def _await_terminal_pair(
+    web_base: str, id_ok: str, id_loss: str, timeout: float = 100.0
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    deadline = time.monotonic() + timeout
+    finals: Dict[str, Dict[str, Any]] = {}
+    last: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        for drill_id in (id_ok, id_loss):
+            if drill_id in finals:
+                continue
+            last = httpx.get(f"{web_base}/api/drills/{drill_id}", timeout=5).json()
+            if last.get("status") in {"completed", "failed", "cancelled"}:
+                finals[drill_id] = last
+        if len(finals) == 2:
+            return finals[id_ok], finals[id_loss]
+        time.sleep(0.2)
+    raise AssertionError(
+        "parallel pair timed out; finals="
+        + json.dumps(
+            {k: {"status": v.get("status"), "phase": v.get("phase"), "error": v.get("error")}
+             for k, v in finals.items()},
+            ensure_ascii=False,
+        )
+        + " last="
+        + json.dumps(last, ensure_ascii=False)[:2000]
+    )
+
+
+def _await_released_detail(
+    web_base: str, relay_base: str, drill_id: str, timeout: float = 8.0
+) -> Dict[str, Any]:
+    """Wait until the relay session is gone and the web detail is final."""
+    deadline = time.monotonic() + timeout
+    detail: Dict[str, Any] = {}
+    relay_status = 0
+    while time.monotonic() < deadline:
+        relay_status = httpx.get(
+            f"{relay_base}/relay/sessions/{drill_id}/state", timeout=3
+        ).status_code
+        detail = httpx.get(f"{web_base}/api/drills/{drill_id}", timeout=5).json()
+        relay_view = detail.get("relay") or {}
+        final_in_detail = detail.get("relay_released") or relay_view.get("released")
+        if relay_status == 404 and final_in_detail:
+            return detail
+        time.sleep(0.1)
+    raise AssertionError(
+        f"session {drill_id} not released (relay_status={relay_status}, "
+        f"detail_released={detail.get('relay_released')})"
+    )
+
+
+def parallel_isolation_check(web_port: int, relay_http_port: int) -> Dict[str, Any]:
+    """Two windows at once: no-loss success + full-loss fallback, isolated."""
+    web_base = f"http://127.0.0.1:{web_port}"
+    relay_base = f"http://127.0.0.1:{relay_http_port}"
+
+    common = {
+        "segment_count": 8,
+        "segment_size_kib": 32,
+        "switch_after": 2,
+        "segment_delay_ms": 120,
+        "validation_timeout_ms": 3500,
+        "ack_timeout_ms": 7000,
+    }
+    payload_ok = {**common, "loss_rate": 0.0, "label": "PARALLEL-window-A-no-loss"}
+    payload_loss = {**common, "loss_rate": 1.0, "label": "PARALLEL-window-B-full-loss"}
+
+    # Launch both POSTs concurrently, mimicking two browser windows clicking
+    # their preset buttons at the same time.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_ok = pool.submit(_post_drill, web_base, payload_ok)
+        fut_loss = pool.submit(_post_drill, web_base, payload_loss)
+        id_ok = fut_ok.result(timeout=10)
+        id_loss = fut_loss.result(timeout=10)
+
+    ok_drill, loss_drill = _await_terminal_pair(web_base, id_ok, id_loss)
+
+    # Both uploads must finish on their own QUIC connection.
+    ok_info = assert_common(ok_drill)
+    loss_info = assert_common(loss_drill)
+    assert ok_info["switch"]["state"] == "success", ok_info["switch"]
+    assert loss_info["switch"]["state"] == "reverted", loss_info["switch"]
+
+    # Server-side path validation criterion is still the source of truth.
+    ok_new = int(ok_info["switch"]["new_port"])
+    loss_old = int(loss_info["switch"]["old_port"])
+    assert int(ok_info["peer"]["active_peer_port"]) == ok_new, ok_info["peer"]
+    assert ok_new in [int(p) for p in ok_info["peer"]["validated_ports"]], ok_info["peer"]
+    assert int(loss_info["peer"]["active_peer_port"]) == loss_old, loss_info["peer"]
+
+    # ---- Per-drill relay isolation ---------------------------------------
+    ok_relay_live = ok_info["relay"]
+    loss_relay_live = loss_info["relay"]
+    ok_old = int(ok_info["switch"]["old_port"])
+    loss_old_switch = int(loss_info["switch"]["old_port"])
+    loss_new = int(loss_info["switch"]["new_port"])
+
+    # Distinct server-facing source ports for every session/egress.
+    assert ok_old != loss_old_switch, (ok_old, loss_old_switch)
+    assert ok_new != loss_new, (ok_new, loss_new)
+    all_ports = {ok_old, ok_new, loss_old_switch, loss_new}
+    assert len(all_ports) == 4, all_ports
+
+    # The live views are already scoped to their own session.
+    assert ok_relay_live.get("session_id") == id_ok, ok_relay_live
+    assert loss_relay_live.get("session_id") == id_loss, loss_relay_live
+
+    # Counter / loss-rule isolation: the no-loss window never drops, while the
+    # full-loss window's trial path does.
+    assert int(ok_relay_live.get("dropped_c2s") or 0) == 0, ok_relay_live
+    assert int(ok_relay_live.get("dropped_s2c") or 0) == 0, ok_relay_live
+    assert float(ok_relay_live.get("loss_rate") or 0.0) == 0.0, ok_relay_live
+    assert int(loss_relay_live.get("dropped_c2s") or 0) > 0, loss_relay_live
+    assert float(loss_relay_live.get("loss_rate")) >= 0.999999, loss_relay_live
+
+    # Both drills' send intervals overlap in wall time: they really ran in
+    # parallel rather than being serialized by shared relay state.
+    def active_span(drill: Dict[str, Any]) -> tuple[float, float]:
+        starts = [s.get("started_at") for s in drill.get("segments", []) if s.get("started_at")]
+        ends = [s.get("acknowledged_at") for s in drill.get("segments", []) if s.get("acknowledged_at")]
+        assert starts and ends, drill.get("segments")
+        return min(starts), max(ends)
+
+    start_a, end_a = active_span(ok_drill)
+    start_b, end_b = active_span(loss_drill)
+    overlap = min(end_a, end_b) - max(start_a, start_b)
+    assert overlap > 0.25, f"drills did not overlap meaningfully: overlap={overlap:.2f}s"
+
+    # ---- Release on completion, details retain final values ---------------
+    final_ok = _await_released_detail(web_base, relay_base, id_ok)
+    final_loss = _await_released_detail(web_base, relay_base, id_loss)
+    final_ok_relay = final_ok["relay"]
+    final_loss_relay = final_loss["relay"]
+
+    assert httpx.get(f"{relay_base}/relay/sessions/{id_ok}/state", timeout=3).status_code == 404
+    assert httpx.get(f"{relay_base}/relay/sessions/{id_loss}/state", timeout=3).status_code == 404
+    listing = httpx.get(f"{relay_base}/relay/sessions", timeout=3).json()
+    listed_ids = {s["session_id"] for s in listing.get("sessions", [])}
+    assert id_ok not in listed_ids and id_loss not in listed_ids, listed_ids
+
+    # The web detail still shows THIS drill's final forwarding port + drops.
+    assert int(final_ok_relay["old_port"]) == ok_old
+    assert int(final_ok_relay["new_port"]) == ok_new
+    assert int(final_ok_relay["active_port"]) == ok_new
+    assert int(final_ok_relay["dropped_c2s"]) == 0
+    assert int(final_loss_relay["old_port"]) == loss_old_switch
+    assert int(final_loss_relay["new_port"]) == loss_new
+    assert int(final_loss_relay["active_port"]) == loss_old_switch
+    assert int(final_loss_relay["dropped_c2s"]) > 0
+
+    return {
+        "drill_ids": {"no_loss": id_ok, "full_loss": id_loss},
+        "ports": {
+            "no_loss": {"old": ok_old, "new": ok_new, "active": int(final_ok_relay["active_port"])},
+            "full_loss": {
+                "old": loss_old_switch,
+                "new": loss_new,
+                "active": int(final_loss_relay["active_port"]),
+            },
+        },
+        "dropped_c2s": {
+            "no_loss": int(final_ok_relay["dropped_c2s"]),
+            "full_loss": int(final_loss_relay["dropped_c2s"]),
+        },
+        "overlap_seconds": round(overlap, 2),
+        "unique_bytes_each": ok_info["server"]["unique_bytes"],
+        "storage_write_syscalls": {
+            "no_loss": ok_info["server"]["storage_write_syscalls"],
+            "full_loss": loss_info["server"]["storage_write_syscalls"],
+        },
+        "sessions_released": True,
+    }
 
 
 async def duplicate_idempotency_check(quic_port: int, server_http: str) -> Dict[str, Any]:
@@ -294,6 +475,8 @@ def main() -> int:
             duplicate_idempotency_check(quic_udp, f"http://127.0.0.1:{server_http}")
         )
 
+        parallel = parallel_isolation_check(web_http, relay_http)
+
         summary = {
             "run_dir": str(run_dir),
             "success": {
@@ -319,6 +502,7 @@ def main() -> int:
                 "dropped_s2c": relay.get("dropped_s2c"),
             },
             "duplicate_idempotency": duplicate,
+            "parallel_isolation": parallel,
         }
         print("E2E_OK")
         print(json.dumps(summary, ensure_ascii=False, indent=2))
